@@ -117,18 +117,63 @@ function findCoverHrefFromMeta(opfContent: string): string | null {
 }
 
 /**
+ * Compare two filesystem paths, accounting for case-insensitivity on Windows.
+ */
+function pathsEqual(a: string, b: string): boolean {
+  const resolvedA = path.resolve(a);
+  const resolvedB = path.resolve(b);
+  if (process.platform === 'win32') {
+    return resolvedA.toLowerCase() === resolvedB.toLowerCase();
+  }
+  return resolvedA === resolvedB;
+}
+
+/**
+ * Check whether filePath is strictly inside dirPath (case-insensitive on Windows).
+ */
+function isPathInsideDir(filePath: string, dirPath: string): boolean {
+  const resolvedFile = path.resolve(filePath);
+  const resolvedDir = path.resolve(dirPath);
+  const normFile = process.platform === 'win32' ? resolvedFile.toLowerCase() : resolvedFile;
+  const normDir = process.platform === 'win32' ? resolvedDir.toLowerCase() : resolvedDir;
+  const dirWithSep = normDir.endsWith(path.sep) ? normDir : normDir + path.sep;
+  return normFile.startsWith(dirWithSep);
+}
+
+/**
+ * Retry transient Windows file-lock errors (EBUSY / EPERM / EACCES).
+ */
+async function retryFsOp<T>(fn: () => Promise<T>, retries = 4, delayMs = 150): Promise<T> {
+  let lastErr: unknown;
+  for (let i = 0; i < retries; i++) {
+    try {
+      return await fn();
+    } catch (err: any) {
+      lastErr = err;
+      if (err?.code === 'EBUSY' || err?.code === 'EPERM' || err?.code === 'EACCES') {
+        await new Promise((r) => setTimeout(r, delayMs * (i + 1)));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
+/**
  * Generates a safe filename for a book.
  */
 function generateSafeFilename(title: string, author?: string | null, fallbackId?: string): string {
   let name = title;
-  if (author) {
-    name = `${title} (${author})`;
+  if (author && author.trim()) {
+    name = `${title} (${author.trim()})`;
   }
   return name.replace(/[<>:"/\\|?*]/g, '_').trim() || fallbackId || 'book';
 }
 
 /**
  * Copy an EPUB to the managed library folder and update the DB.
+ * If this book already had a differently-named file inside the library folder, removes the old copy.
  */
 export async function copyEpubToLibrary(
   tsgId: string,
@@ -141,10 +186,37 @@ export async function copyEpubToLibrary(
     throw new Error('No managed library folder set. Please set one in Settings.');
   }
 
+  await fs.promises.mkdir(libraryFolder, { recursive: true });
+
+  const existingBook = getBook(tsgId);
+  const previousPath = existingBook?.epub_path || null;
+
   const safeName = generateSafeFilename(title, author, tsgId);
   const destPath = path.join(libraryFolder, `${safeName}.epub`);
 
-  await fs.promises.copyFile(sourcePath, destPath);
+  if (pathsEqual(sourcePath, destPath)) {
+    // Handle case-only rename on Windows if sourcePath is already the target file
+    if (path.resolve(sourcePath) !== path.resolve(destPath)) {
+      await retryFsOp(() => fs.promises.rename(sourcePath, destPath));
+    }
+  } else {
+    await retryFsOp(() => fs.promises.copyFile(sourcePath, destPath));
+  }
+
+  // If re-linking and the book previously had a different file in the library folder, remove the stale copy
+  if (
+    previousPath &&
+    isPathInsideDir(previousPath, libraryFolder) &&
+    !pathsEqual(previousPath, destPath) &&
+    !pathsEqual(previousPath, sourcePath)
+  ) {
+    await retryFsOp(() => fs.promises.unlink(previousPath)).catch((err: any) => {
+      if (err?.code !== 'ENOENT') {
+        console.error(`Failed to remove previous EPUB ${previousPath}:`, err);
+      }
+    });
+  }
+
   dbLinkEpub(tsgId, destPath);
 
   return destPath;
@@ -160,6 +232,8 @@ export async function reExportAllBooks(
   if (!libraryFolder) {
     throw new Error('No managed library folder set.');
   }
+
+  await fs.promises.mkdir(libraryFolder, { recursive: true });
 
   const books = getAllBooks().filter(b => b.epub_path);
   const total = books.length;
@@ -177,13 +251,13 @@ export async function reExportAllBooks(
       const safeName = generateSafeFilename(book.title, book.author, book.tsg_id);
       const destPath = path.join(libraryFolder, `${safeName}.epub`);
 
-      // Only copy if the epub_path is different from destPath
+      // Only move/copy if the epub_path is different from destPath
       if (path.resolve(book.epub_path) !== path.resolve(destPath)) {
-        await fs.promises.copyFile(book.epub_path, destPath);
-        
-        const isInsideLibrary = path.resolve(book.epub_path).startsWith(path.resolve(libraryFolder));
-        if (isInsideLibrary) {
-          await fs.promises.unlink(book.epub_path).catch(() => {});
+        if (isPathInsideDir(book.epub_path, libraryFolder)) {
+          // Rename in-place inside the canonical library folder so we never leave a 2nd copy
+          await retryFsOp(() => fs.promises.rename(book.epub_path!, destPath));
+        } else {
+          await retryFsOp(() => fs.promises.copyFile(book.epub_path!, destPath));
         }
         
         dbLinkEpub(book.tsg_id, destPath);
@@ -263,8 +337,6 @@ export async function editEpubMetadata(
         opfContent = opfContent.slice(0, manifestEnd) + coverItem + opfContent.slice(manifestEnd);
       }
     }
-
-    updateCoverPath(tsgId, metadata.coverImagePath);
   }
 
   zip.file(opfPath, opfContent);
@@ -276,28 +348,32 @@ export async function editEpubMetadata(
     compressionOptions: { level: 9 },
   });
 
-  await fs.promises.writeFile(epubPath, updatedData);
-
-  // Auto-sync to library folder after metadata edit
+  // Determine canonical target path and maintain a single canonical file (never create a 2nd copy)
   const libraryFolder = getSetting('libraryFolder');
-  if (libraryFolder) {
-    const book = getBook(tsgId);
-    if (book) {
-      const displayTitle = metadata.title || book.title;
-      const displayAuthor = metadata.author || book.author;
-      const safeName = generateSafeFilename(displayTitle, displayAuthor, tsgId);
-      const destPath = path.join(libraryFolder, `${safeName}.epub`);
-      if (path.resolve(epubPath) !== path.resolve(destPath)) {
-        await fs.promises.copyFile(epubPath, destPath);
-        
-        const isInsideLibrary = path.resolve(epubPath).startsWith(path.resolve(libraryFolder));
-        if (isInsideLibrary) {
-          await fs.promises.unlink(epubPath).catch(() => {});
-        }
-        
-        dbLinkEpub(tsgId, destPath);
+  const book = getBook(tsgId);
+  let targetPath = epubPath;
+
+  if (libraryFolder && book) {
+    await fs.promises.mkdir(libraryFolder, { recursive: true });
+    const displayTitle = metadata.title?.trim() || book.title;
+    const displayAuthor = metadata.author !== undefined ? metadata.author : book.author;
+    const safeName = generateSafeFilename(displayTitle, displayAuthor, tsgId);
+    const destPath = path.join(libraryFolder, `${safeName}.epub`);
+
+    if (path.resolve(epubPath) !== path.resolve(destPath)) {
+      if (isPathInsideDir(epubPath, libraryFolder)) {
+        // Rename the existing canonical file in-place before writing updated contents
+        await retryFsOp(() => fs.promises.rename(epubPath, destPath));
       }
+      targetPath = destPath;
+      dbLinkEpub(tsgId, destPath);
     }
+  }
+
+  await retryFsOp(() => fs.promises.writeFile(targetPath, updatedData));
+
+  if (metadata.coverImagePath) {
+    updateCoverPath(tsgId, metadata.coverImagePath);
   }
 }
 

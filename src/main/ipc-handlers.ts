@@ -46,17 +46,13 @@ export function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('db:update-book-metadata', async (_event, tsgId: string, metadata: BookMetadata) => {
-    dbUpdateMeta(tsgId, metadata);
-
-    // If EPUB is linked, also update the EPUB file (which auto-syncs to library)
+    // If EPUB is linked, update/rename the canonical EPUB file first so DB and file stay in sync
     const book = getBook(tsgId);
     if (book?.epub_path) {
-      try {
-        await editEpubMetadata(book.epub_path, metadata, tsgId);
-      } catch (err) {
-        console.error('Failed to update EPUB metadata:', err);
-      }
+      await editEpubMetadata(book.epub_path, metadata, tsgId);
     }
+
+    dbUpdateMeta(tsgId, metadata);
   });
 
   ipcMain.handle('db:link-epub', async (event, tsgId: string) => {
@@ -193,32 +189,65 @@ export function registerIpcHandlers(): void {
 
   // --- Cover Search ---
   ipcMain.handle('cover:search', async (_event, title: string, author?: string) => {
-    let term = title;
-    if (author) term += ` ${author}`;
+    let term = title.trim();
+    if (author?.trim()) term += ` ${author.trim()}`;
 
-    const query = new URLSearchParams({
-      term: term,
-      country: 'gb',
-      entity: 'ebook',
-      limit: '25'
-    });
+    const fetchStorefront = async (country: 'gb' | 'us'): Promise<{ thumb: string; full: string }[]> => {
+      const query = new URLSearchParams({
+        term,
+        country,
+        entity: 'ebook',
+        limit: '25',
+      });
 
-    try {
-      const resp = await net.fetch(`https://itunes.apple.com/search?${query.toString()}`);
-      if (!resp.ok) return [];
-      const data = await resp.json() as any;
-      if (!data.results) return [];
+      try {
+        const resp = await net.fetch(`https://itunes.apple.com/search?${query.toString()}`);
+        if (!resp.ok) return [];
+        const data = await resp.json() as any;
+        if (!Array.isArray(data.results)) return [];
 
-      return data.results
-        .filter((r: any) => r.artworkUrl100)
-        .map((r: any) => ({
-          thumb: r.artworkUrl100,
-          full: r.artworkUrl100.replace('100x100bb', '5000x5000bb')
-        }));
-    } catch (err) {
-      console.error('Failed to search covers:', err);
-      return [];
+        return data.results
+          .filter((r: any) => r.artworkUrl100)
+          .map((r: any) => ({
+            thumb: r.artworkUrl100 as string,
+            full: (r.artworkUrl100 as string).replace('100x100bb', '5000x5000bb'),
+          }));
+      } catch (err) {
+        console.error(`Failed to search covers (${country}):`, err);
+        return [];
+      }
+    };
+
+    const [gbResults, usResults] = await Promise.all([
+      fetchStorefront('gb'),
+      fetchStorefront('us'),
+    ]);
+
+    // Stagger results: gb_1, us_1, gb_2, us_2, ... while deduplicating identical artwork
+    const merged: { thumb: string; full: string }[] = [];
+    const seen = new Set<string>();
+
+    const getArtworkKey = (url: string): string => {
+      try {
+        return new URL(url).pathname;
+      } catch {
+        return url;
+      }
+    };
+
+    const maxLen = Math.max(gbResults.length, usResults.length);
+    for (let i = 0; i < maxLen; i++) {
+      for (const item of [gbResults[i], usResults[i]]) {
+        if (!item) continue;
+        const key = getArtworkKey(item.full);
+        if (!seen.has(key)) {
+          seen.add(key);
+          merged.push(item);
+        }
+      }
     }
+
+    return merged;
   });
 
   ipcMain.handle('cover:download', async (_event, url: string) => {
