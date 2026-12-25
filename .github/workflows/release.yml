@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, macos-latest, ubuntu-latest]
+        os: [windows-2022, macos-latest, ubuntu-24.04]
 
     steps:
       - name: Checkout Code
@@ -32,7 +32,7 @@ jobs:
         run: npm install
 
       - name: Install Linux Build Dependencies
-        if: matrix.os == 'ubuntu-latest'
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y rpm fakeroot dpkg
 
       - name: Publish Release
